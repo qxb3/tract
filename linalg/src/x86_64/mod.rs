@@ -100,10 +100,10 @@ fn cpuid_vendor() -> Vendor {
     Vendor::Other
 }
 
-pub mod accumulate_strided;
 pub mod act;
 pub mod act_f16;
 pub mod act_f16_fp16;
+pub mod add_run;
 
 // CPUID probes, tile permission syscalls and uarch burst measurements: host machinery
 // with no kernel to enumerate, and only ever consulted by `isa_set`.

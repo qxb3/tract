@@ -305,8 +305,6 @@ fn eval_with_kernel<T: Datum + Float + Copy + AddAssign<T>>(
     n_o_hkwk_hw: &Tensor,
     output: &mut Tensor,
 ) -> TractResult<()> {
-    let accumulate = tract_linalg::routines::accumulate_strided::<T>()
-        .expect("every float type has a strided accumulation");
     unsafe {
         eval_t_generic::<T>(
             op,
@@ -315,7 +313,6 @@ fn eval_with_kernel<T: Datum + Float + Copy + AddAssign<T>>(
             spatial_output_details,
             n_o_hkwk_hw,
             output,
-            move |o, os, i, is, len| accumulate(o, os, i, is, len),
         )
     }
 }
@@ -331,7 +328,6 @@ macro_rules! impl_eval {
                         spatial_output_details: &[ComputedPaddedDim<usize>],
                         n_o_hkwk_hw: &Tensor,
                         output: &mut Tensor,
-                        acc: impl Fn(*mut T, isize, *const T, isize, usize) + Copy + 'static,
                         ) -> TractResult<()> {
                         let mut output_plain = output.try_as_plain_ram_mut()?;
                         let output = output_plain.to_array_view_mut::<T>()?;
@@ -344,7 +340,6 @@ macro_rules! impl_eval {
                                 spatial_output_details,
                                 &n_o_hkwk_hw,
                                 &mut output.into_dimensionality().unwrap(),
-                                acc,
                                 ),
                             2 => [<main_loop_2d_ $suffix>](
                                 op,
@@ -353,7 +348,6 @@ macro_rules! impl_eval {
                                 spatial_output_details,
                                 &n_o_hkwk_hw,
                                 &mut output.into_dimensionality().unwrap(),
-                                acc,
                                 ),
                             3 => [<main_loop_3d_ $suffix>](
                                 op,
@@ -362,7 +356,6 @@ macro_rules! impl_eval {
                                 spatial_output_details,
                                 &n_o_hkwk_hw,
                                 &mut output.into_dimensionality().unwrap(),
-                                acc,
                                 ),
                             _ => [<main_loop_ $suffix>](
                                 op,
@@ -371,7 +364,6 @@ macro_rules! impl_eval {
                                 spatial_output_details,
                                 &n_o_hkwk_hw,
                                 &mut output.into_dimensionality().unwrap(),
-                                acc,
                                 ),
                         }
                     }
@@ -383,7 +375,6 @@ macro_rules! impl_eval {
                     spatial_output_details: &[ComputedPaddedDim<usize>],
                     n_o_hkwk_hw: &ArrayView4<T>,
                     output: &mut ArrayViewMut3<T>,
-                    acc: impl Fn(*mut T, isize, *const T, isize, usize) + Copy + 'static,
                     ) -> TractResult<()> {
                     let n = *output_shape.n().unwrap_or(&1);
                     let kernel_len = op.pool_spec.kernel_shape[0];
@@ -401,6 +392,7 @@ macro_rules! impl_eval {
                     let t = n_o_hkwk_hw.strides();
                     let optr = output.as_mut_ptr();
                     let tptr = n_o_hkwk_hw.as_ptr();
+                    let add = tract_linalg::routines::add_run::<T>(x_stride as isize * o_x, t[3]).expect("every float type has a strided add");
                     for n in 0..n as isize {
                         for o in 0..*output_shape.c() as isize {
                             for kx in 0..kernel_len {
@@ -414,11 +406,9 @@ macro_rules! impl_eval {
                                 }
                                 let x = x_base + (gx_start * x_stride) as isize;
                                 unsafe {
-                                    acc(
+                                    add.run(
                                         optr.offset(n * o_n + o * o_c + x * o_x),
-                                        x_stride as isize * o_x,
                                         tptr.offset(n * t[0] + o * t[1] + kx as isize * t[2] + gx_start as isize * t[3]),
-                                        t[3],
                                         gx_end - gx_start,
                                     )
                                 };
@@ -435,7 +425,6 @@ macro_rules! impl_eval {
                     spatial_output_details: &[ComputedPaddedDim<usize>],
                     n_o_hkwk_hw: &ArrayView4<T>,
                     output: &mut ArrayViewMut4<T>,
-                    acc: impl Fn(*mut T, isize, *const T, isize, usize) + Copy + 'static,
                     ) -> TractResult<()> {
                     let n = *output_shape.n().unwrap_or(&1);
                     let x_stride = op.pool_spec.strides().as_ref()[0];
@@ -463,6 +452,7 @@ macro_rules! impl_eval {
                         && let Some(temp) = n_o_hkwk_hw.as_slice()
                         && let Some(output) = output.as_slice_mut()
                     {
+                        let add = tract_linalg::routines::add_run::<T>(y_stride as isize, 1).expect("every float type has a strided add");
                         for n in 0..n {
                             for o in 0..output_c {
                                 let output_base = n * *output_shape.n_stride().unwrap_or(&0)
@@ -487,7 +477,7 @@ macro_rules! impl_eval {
                                             let output_start = output_base + ox * output_x_stride as usize + oy;
                                             let input = &temp[input_start..input_start + iy_end - iy_start];
                                             let output = &mut output[output_start..output_start + (input.len() - 1) * y_stride + 1];
-                                            acc(output.as_mut_ptr(), y_stride as isize, input.as_ptr(), 1, input.len());
+                                            unsafe { add.run(output.as_mut_ptr(), input.as_ptr(), input.len()) };
                                         }
                                     }
                                 }
@@ -495,6 +485,7 @@ macro_rules! impl_eval {
                         }
                         return Ok(());
                     }
+                    let add = tract_linalg::routines::add_run::<T>(output_c_stride, temp_o_stride).expect("every float type has a strided add");
                     unsafe {
                         for n in 0..n {
                             let output = output.as_mut_ptr().add(n * *output_shape.n_stride().unwrap_or(&0));
@@ -518,7 +509,7 @@ macro_rules! impl_eval {
                                             }
                                             let temp = temp.offset(iy as isize * temp_i_stride);
                                             let output = output.offset(oy * output_y_stride);
-                                            acc(output, output_c_stride, temp, temp_o_stride, output_c)
+                                            add.run(output, temp, output_c)
                                         }
                                     }
                                 }
@@ -535,7 +526,6 @@ macro_rules! impl_eval {
                     spatial_output_details: &[ComputedPaddedDim<usize>],
                     n_o_hkwk_hw: &ArrayView4<T>,
                     output: &mut ArrayViewMut5<T>,
-                    acc: impl Fn(*mut T, isize, *const T, isize, usize) + Copy + 'static,
                     ) -> TractResult<()> {
                     let n = *output_shape.n().unwrap_or(&1);
                     let [kx_len, ky_len, kz_len] =
@@ -562,6 +552,7 @@ macro_rules! impl_eval {
                     let t = n_o_hkwk_hw.strides();
                     let optr = output.as_mut_ptr();
                     let tptr = n_o_hkwk_hw.as_ptr();
+                    let add = tract_linalg::routines::add_run::<T>(z_stride as isize * o_z, t[3]).expect("every float type has a strided add");
                     for n in 0..n as isize {
                         for o in 0..*output_shape.c() as isize {
                             for kx in 0..kx_len {
@@ -589,11 +580,9 @@ macro_rules! impl_eval {
                                                 }
                                                 let gix = ((gx * gy_len + gy) * gz_len + gz_start) as isize;
                                                 unsafe {
-                                                    acc(
+                                                    add.run(
                                                         optr.offset(n * o_n + o * o_c + x * o_x + y * o_y + z * o_z),
-                                                        z_stride as isize * o_z,
                                                         tptr.offset(n * t[0] + o * t[1] + kix * t[2] + gix * t[3]),
-                                                        t[3],
                                                         gz_end - gz_start,
                                                     )
                                                 };
@@ -614,11 +603,11 @@ macro_rules! impl_eval {
                     spatial_output_details: &[ComputedPaddedDim<usize>],
                     n_o_hkwk_hw: &ArrayView4<T>,
                     output: &mut ArrayViewMutD<T>,
-                    acc: impl Fn(*mut T, isize, *const T, isize, usize) + Copy + 'static,
                     ) -> TractResult<()> {
                     let n = *output_shape.n().unwrap_or(&1);
                     let strides = op.pool_spec.strides();
                     let dilations = op.pool_spec.dilations();
+                    let add = tract_linalg::routines::add_run::<T>(1, 1).expect("every float type has a strided add");
                     for n in 0..n {
                         for o in 0..*output_shape.c() {
                             for (kix, kcoords) in
@@ -648,7 +637,7 @@ macro_rules! impl_eval {
                                                         let ocoord = op.pool_spec.data_format.with_n().from_n_c_hw(n, o, ocoord)?;
                                                         let value = n_o_hkwk_hw[(n, o, kix, gix)];
                                                         let slot: *mut T = &mut output[&*ocoord.shape];
-                                                        acc(slot, 1, &value, 1, 1);
+                                                        unsafe { add.run(slot, &value, 1) };
                                                     }
                                         }
                                 }
